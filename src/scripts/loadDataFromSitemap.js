@@ -1,5 +1,6 @@
 const fs = require('fs')
 const http = require('http')
+const path = require('path')
 
 const axios = require('axios')
 const xml2js = require('xml2js')
@@ -15,6 +16,116 @@ const HEADLESS_MODE = process.env.HEADLESS === 'true'
 
 let app, server, io
 const logs = []
+
+// --- Run lock + status file (read by /api/admin/scraper/*) ---
+const LOG_DIR = process.env.SCRAPER_LOG_DIR || path.join(process.cwd(), 'logs')
+const LOCK_FILE = path.join(LOG_DIR, 'scraper.lock')
+const STATUS_FILE = path.join(LOG_DIR, 'scraper-status.json')
+const STATUS_EVERY = 25
+const MAX_LAST_ERRORS = 20
+
+const runStatus = {
+  state: 'running',
+  pid: process.pid,
+  source: process.env.SCRAPER_SOURCE || 'cron',
+  startedAt: new Date().toISOString(),
+  updatedAt: null,
+  finishedAt: null,
+  totalUrls: 0,
+  processed: 0,
+  newProducts: 0,
+  updatedProducts: 0,
+  updatedPrices: 0,
+  deletedProducts: 0,
+  invalidUrls: 0,
+  errorCount: 0,
+  lastErrors: [],
+  error: null
+}
+
+const writeStatus = () => {
+  try {
+    runStatus.updatedAt = new Date().toISOString()
+    const tmp = `${STATUS_FILE}.${process.pid}.tmp`
+    fs.writeFileSync(tmp, JSON.stringify(runStatus, null, 2))
+    fs.renameSync(tmp, STATUS_FILE)
+  } catch (error) {
+    console.error('Error writing scraper status:', error.message)
+  }
+}
+
+const recordError = (message) => {
+  runStatus.errorCount++
+  runStatus.lastErrors.push(`${new Date().toISOString()} ${message}`)
+  if (runStatus.lastErrors.length > MAX_LAST_ERRORS)
+    runStatus.lastErrors.shift()
+}
+
+const isPidAlive = (pid) => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (error) {
+    return error.code === 'EPERM'
+  }
+}
+
+// Returns false if another live run holds the lock.
+const acquireLock = () => {
+  fs.mkdirSync(LOG_DIR, { recursive: true })
+  const content = JSON.stringify({
+    pid: process.pid,
+    startedAt: runStatus.startedAt,
+    source: runStatus.source
+  })
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      fs.writeFileSync(LOCK_FILE, content, { flag: 'wx' })
+      return true
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error
+      let holder = null
+      try {
+        holder = JSON.parse(fs.readFileSync(LOCK_FILE, 'utf8'))
+      } catch {}
+      if (holder && holder.pid !== process.pid && isPidAlive(holder.pid)) {
+        return false
+      }
+      fs.rmSync(LOCK_FILE, { force: true }) // stale lock
+    }
+  }
+  return false
+}
+
+const releaseLock = () => {
+  try {
+    const holder = JSON.parse(fs.readFileSync(LOCK_FILE, 'utf8'))
+    if (holder.pid === process.pid) fs.rmSync(LOCK_FILE, { force: true })
+  } catch {}
+}
+
+if (!acquireLock()) {
+  console.log('⏭️ Another scraper run is in progress. Exiting.')
+  process.exit(0)
+}
+
+process.on('exit', () => {
+  if (runStatus.state === 'running') {
+    runStatus.state = 'failed'
+    runStatus.error = runStatus.error || 'process exited unexpectedly'
+    runStatus.finishedAt = new Date().toISOString()
+    writeStatus()
+  }
+  releaseLock()
+})
+for (const signal of ['SIGINT', 'SIGTERM']) {
+  process.on(signal, () => {
+    runStatus.error = `killed by ${signal}`
+    process.exit(1)
+  })
+}
+writeStatus()
 
 if (!HEADLESS_MODE) {
   app = express()
@@ -156,6 +267,8 @@ const readSitemap = async (urlOrPath) => {
     const urls = await fetchUrls(urlOrPath)
 
     console.log(`🌐 URls found in sitemap: ${urls.length}`)
+    runStatus.totalUrls = urls.length
+    writeStatus()
 
     let skipRateLimit = SKIP_RATE_LIMIT
 
@@ -185,6 +298,7 @@ const readSitemap = async (urlOrPath) => {
             console.log('💾 Product saved:', product.display_name)
 
             newProducts++
+            runStatus.newProducts = newProducts
             // If product exists in DB but display name is different, update it
           } else if (existProductInDB.displayName !== product.display_name) {
             existProductInDB = await prisma.product.update({
@@ -195,6 +309,7 @@ const readSitemap = async (urlOrPath) => {
             console.log('🔄 Product updated:', product.display_name)
 
             updatedProducts++
+            runStatus.updatedProducts = updatedProducts
           } else if (image && existProductInDB.image !== image) {
             existProductInDB = await prisma.product.update({
               where: { id: existProductInDB.id },
@@ -250,6 +365,7 @@ const readSitemap = async (urlOrPath) => {
               `💰 New price saved for: ${product.display_name}: ${currentUnitPrice}`
             )
             updatedPrices++
+            runStatus.updatedPrices = updatedPrices
           }
 
           if (skipRateLimit === 0) {
@@ -279,6 +395,7 @@ const readSitemap = async (urlOrPath) => {
               console.log(`❌ Product not found. Deleted: ${productId}`)
               await saveToErrorLog(`Product not found. Deleted: ${productId}`)
               saveErrors.push(`Product not found. Deleted: ${productId}`)
+              runStatus.deletedProducts++
             } else {
               console.log(
                 `⚠️ Product not found in API and doesn't exist in DB: ${productId}`
@@ -287,13 +404,22 @@ const readSitemap = async (urlOrPath) => {
                 `Product not found in API and doesn't exist in DB: ${productId}`
               )
             }
+          } else {
+            const message = `Error processing product ${productIdMatch[0]}: ${error.message}`
+            console.log(`⚠️ ${message}`)
+            await saveToErrorLog(message)
+            recordError(message)
           }
         }
       } else {
         console.log('‼️ Invalid URL:', url)
         await saveToErrorLog(`Invalid URL: ${url}`)
         invalidUrlErrors.push(url)
+        runStatus.invalidUrls++
       }
+
+      runStatus.processed++
+      if (runStatus.processed % STATUS_EVERY === 0) writeStatus()
     }
 
     console.log('🔍 URLs found:', urls.length)
@@ -324,6 +450,10 @@ const readSitemap = async (urlOrPath) => {
 
     await sendTelegramMessage(telegramMessage)
 
+    runStatus.state = 'success'
+    runStatus.finishedAt = new Date().toISOString()
+    writeStatus()
+
     if (!HEADLESS_MODE && server) {
       server.close()
     }
@@ -332,6 +462,13 @@ const readSitemap = async (urlOrPath) => {
   } catch (error) {
     await saveToErrorLog(`Error reading sitemap: ${error.message}`)
     await sendTelegramMessage(`Error reading sitemap: ${error.message}`)
+
+    runStatus.state = 'failed'
+    runStatus.error = error.message
+    runStatus.finishedAt = new Date().toISOString()
+    recordError(`Error reading sitemap: ${error.message}`)
+    writeStatus()
+    process.exit(1)
   }
 }
 

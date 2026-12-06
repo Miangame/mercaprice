@@ -16,6 +16,7 @@ model Product {
   searchvector    Unsupported("tsvector")
   image           String?
   referenceFormat String?
+  watchlist       WatchlistItem?
 }
 
 model PriceHistory {
@@ -25,6 +26,8 @@ model PriceHistory {
   bulkPrice  Float
   unitPrice  Float
   recordedAt DateTime @default(now())
+
+  @@index([productId, recordedAt])
 }
 
 model Warehouse {
@@ -32,4 +35,12 @@ model Warehouse {
   externalId String    @unique
   postalCode String
   deletedAt  DateTime?
+}
+
+model WatchlistItem {
+  id          Int      @id @default(autoincrement())
+  productId   String   @unique @db.Uuid
+  product     Product  @relation(fields: [productId], references: [id], onDelete: Cascade)
+  targetPrice Float
+  createdAt   DateTime @default(now())
 }
