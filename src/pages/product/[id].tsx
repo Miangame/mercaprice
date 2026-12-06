@@ -1,6 +1,6 @@
 import { PriceHistory } from '@prisma/client'
 import { useRouter } from 'next/router'
-import { useCallback, useEffect } from 'react'
+import { useEffect } from 'react'
 import useSWR from 'swr'
 import { GetServerSideProps } from 'next'
 import { FaExternalLinkAlt } from 'react-icons/fa'
@@ -91,41 +91,28 @@ const ProductPage = ({
         )
       : []
 
-  const updateProduct = useCallback(async () => {
-    const response = await fetch('/api/update-product', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ product, originalData })
-    })
-
-    if (!response.ok) {
-      console.error('Error updating product')
-    } else {
-      console.log('✅ Product updated')
-    }
-  }, [product, originalData])
-
+  // Ask the server to re-check this product against Mercadona. The server
+  // fetches the data itself; nothing the browser sends is trusted.
   useEffect(() => {
+    if (!originalData || !product?.id) return
+
     const currentUnitPrice = parseFloat(
-      originalData?.price_instructions.unit_price || '0'
+      originalData.price_instructions?.unit_price || '0'
     )
     const currentBulkPrice = parseFloat(
-      originalData?.price_instructions.bulk_price || '0'
+      originalData.price_instructions?.bulk_price || '0'
     )
 
     if (
-      originalData &&
-      product &&
-      (originalData.display_name !== product.displayName ||
-        (originalData.photos[0] &&
-          originalData.photos[0].regular &&
-          originalData.photos[0].regular !== product.image) ||
-        product.unitPrice !== currentUnitPrice ||
-        product.bulkPrice !== currentBulkPrice)
+      originalData.display_name !== product.displayName ||
+      product.unitPrice !== currentUnitPrice ||
+      product.bulkPrice !== currentBulkPrice
     ) {
-      updateProduct()
+      fetch(`/api/refresh-product/${product.id}`, { method: 'POST' }).catch(
+        () => console.error('Error refreshing product')
+      )
     }
-  }, [product, originalData, updateProduct])
+  }, [product, originalData])
 
   const pageVariants = {
     initial: { opacity: 0, x: -20 },

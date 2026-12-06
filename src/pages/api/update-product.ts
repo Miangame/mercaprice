@@ -1,72 +1,47 @@
 import { NextApiRequest, NextApiResponse } from 'next'
 
 import { OriginalProduct } from '@/types/OriginalProduct'
-import { ProductWithPrice } from '@/types/ProductWithPrice'
-import { prisma } from '@/lib/prisma'
+import { allowMethods, requireAdmin } from '@/lib/server/adminAuth'
+import {
+  applyProductUpdate,
+  getStoredProductState
+} from '@/lib/server/productSync'
 
+/**
+ * Admin-only: applies Mercadona product data to a stored product.
+ * Body: { data: { id: <Product.id> }, originalData: <Mercadona product JSON> }
+ */
 export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse
 ) {
-  if (req.method !== 'POST') {
-    return res.status(405).json({ error: 'Method not allowed' })
-  }
+  if (!allowMethods(req, res, ['POST'])) return
+  if (!requireAdmin(req, res)) return
 
-  const {
-    data,
-    originalData: currentData
-  }: { data: ProductWithPrice; originalData: OriginalProduct } = req.body
+  const body = req.body ?? {}
+  const data: { id?: unknown } | undefined = body.data ?? body.product
+  const currentData: OriginalProduct | undefined = body.originalData
 
-  if (!data || !currentData) {
+  if (
+    !data ||
+    typeof data.id !== 'string' ||
+    !currentData ||
+    typeof currentData !== 'object' ||
+    !currentData.price_instructions
+  ) {
     return res.status(400).json({ error: 'Invalid data' })
   }
 
   try {
-    const currentUnitPrice = parseFloat(
-      currentData.price_instructions.unit_price || '0'
-    )
-    const currentBulkPrice = parseFloat(
-      currentData.price_instructions.bulk_price || '0'
-    )
+    const stored = await getStoredProductState(data.id)
 
-    if (
-      data.unitPrice !== currentUnitPrice ||
-      data.bulkPrice !== currentBulkPrice
-    ) {
-      await prisma.priceHistory.create({
-        data: {
-          productId: data.id,
-          unitPrice: currentUnitPrice,
-          bulkPrice: currentBulkPrice
-        }
-      })
-
-      console.log('Price history updated')
+    if (!stored) {
+      return res.status(404).json({ error: 'Product not found' })
     }
 
-    if (data.displayName !== currentData.display_name) {
-      await prisma.product.update({
-        where: { id: data.id },
-        data: { displayName: currentData.display_name }
-      })
+    const result = await applyProductUpdate(stored, currentData)
 
-      console.log('Product name updated')
-    }
-
-    if (
-      currentData.photos[0] &&
-      currentData.photos[0].regular &&
-      data.image !== currentData.photos[0].regular
-    ) {
-      await prisma.product.update({
-        where: { id: data.id },
-        data: { image: currentData.thumbnail }
-      })
-
-      console.log('Product image updated')
-    }
-
-    return res.status(200).json({ message: 'Product updated' })
+    return res.status(200).json({ message: 'Product updated', ...result })
   } catch (error) {
     console.error('Error updating product:', error)
     return res.status(500).json({ error: 'Internal server error' })
